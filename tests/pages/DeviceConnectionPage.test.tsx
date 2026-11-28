@@ -1389,6 +1389,115 @@ describe("DeviceConnectionPage", () => {
       expect(driverOf("co2")).toBe("lib-sd-co2");
     });
 
+    it("applies a single-sensor version under a chosen id, uploading with its driver", async () => {
+      const board = makeBoard();
+      installSerial([], board.port);
+      const user = userEvent.setup();
+      const sensorSynced = vi.fn();
+      const sensorLibrary: LibraryConfigDetail = {
+        id: "libs1",
+        name: "temp-standard",
+        isPublic: true,
+        createdAt: "2026-01-01T00:00:00Z",
+        SensorLibraryConfigVersion: [
+          {
+            id: "ssv1",
+            version: 1,
+            SensorConfig: {
+              id: "sc9",
+              name: "temp01",
+              config: { object: "sensor", type: "ds18b20", wait_time: 7 },
+              sensorDriverId: "lib-sd-temp",
+            },
+          },
+        ],
+      };
+      server.use(
+        ...commonHandlers(),
+        http.get(`${API}/device`, () => HttpResponse.json([device])),
+        http.get(`${API}/sensor/libraryConfig`, () => HttpResponse.json([sensorLibrary])),
+        http.get(`${API}/sensor/libraryConfig/libs1`, () => HttpResponse.json(sensorLibrary)),
+        http.post(`${API}/sensor/config`, async ({ request }) => {
+          sensorSynced(await request.json());
+          return new HttpResponse(null, { status: 201 });
+        }),
+      );
+      renderWithProviders(<DeviceConnectionPage />, { route: "/connect?apply=sensor:libs1:1" });
+      await connect(user);
+      const target = await screen.findByLabelText("Sensor id on this board");
+      await waitFor(() => expect(target).toHaveValue("temp01"));
+      expect(target).toHaveAccessibleDescription(/updated; otherwise one is added/);
+      // Applied as a new sensor, under a different id than the one it was saved with.
+      await user.clear(target);
+      await user.type(target, "TEMP02");
+
+      await user.click(screen.getByRole("button", { name: "Review changes" }));
+      const planned = await screen.findByRole("list", { name: "Planned changes" });
+      // Board ids are lower case.
+      expect(within(planned).getByText(/Add sensor temp02 \(ds18b20\)/)).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /^Apply \d+ changes?$/ }));
+      expect(await screen.findByText(/Applied to the board/)).toBeInTheDocument();
+
+      // Whatever case the board reports the id in, the upload carries the version's driver.
+      const added = sensorSynced.mock.calls
+        .map(([body]) => body as { name: string; sensorDriverId: string; source?: unknown })
+        .find((body) => body.name.toLowerCase() === "temp02");
+      expect(added).toMatchObject({ sensorDriverId: "lib-sd-temp", source: { kind: "sensor", versionId: "ssv1" } });
+    });
+
+    it("applies a datalogger version, uploading with its driver and source", async () => {
+      const board = makeBoard();
+      installSerial([], board.port);
+      const user = userEvent.setup();
+      const dataloggerSynced = vi.fn();
+      const dataloggerLibrary: LibraryConfigDetail = {
+        id: "libd1",
+        name: "dl-standard",
+        isPublic: true,
+        createdAt: "2026-01-01T00:00:00Z",
+        DataloggerLibraryConfigVersion: [
+          {
+            id: "dlv1",
+            version: 1,
+            DataloggerConfig: {
+              id: "dc9",
+              name: "datalogger",
+              config: { object: "datalogger", site_name: "SITE-D" },
+              dataloggerDriverId: "lib-dd",
+            },
+          },
+        ],
+      };
+      server.use(
+        ...commonHandlers(),
+        http.get(`${API}/device`, () => HttpResponse.json([device])),
+        http.get(`${API}/datalogger/libraryConfig`, () => HttpResponse.json([dataloggerLibrary])),
+        http.get(`${API}/datalogger/libraryConfig/libd1`, () => HttpResponse.json(dataloggerLibrary)),
+        http.post(`${API}/datalogger/config`, async ({ request }) => {
+          dataloggerSynced(await request.json());
+          return new HttpResponse(null, { status: 201 });
+        }),
+      );
+      renderWithProviders(<DeviceConnectionPage />, { route: "/connect?apply=datalogger:libd1:1" });
+      await connect(user);
+      expect(await screen.findByRole("tab", { name: "From library" })).toHaveAttribute("aria-selected", "true");
+
+      await user.click(await screen.findByRole("button", { name: "Review changes" }));
+      const planned = await screen.findByRole("list", { name: "Planned changes" });
+      expect(within(planned).getByText(/^Datalogger: change 1 setting/)).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /^Apply \d+ changes?$/ }));
+      expect(await screen.findByText(/Applied to the board/)).toBeInTheDocument();
+
+      expect(board.state.datalogger.site_name).toBe("SITE-D");
+      expect(dataloggerSynced).toHaveBeenCalledWith(
+        expect.objectContaining({
+          dataloggerDriverId: "lib-dd",
+          source: { kind: "datalogger", versionId: "dlv1" },
+          config: expect.objectContaining({ site_name: "SITE-D" }),
+        }),
+      );
+    });
+
     it("offers to record a matching board as on the version, then says it's applied", async () => {
       const board = matchingBoard();
       let recorded: string | null = null;

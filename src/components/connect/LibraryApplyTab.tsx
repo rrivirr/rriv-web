@@ -348,19 +348,22 @@ export function LibraryApplyTab({
               </label>
             ) : null}
             {kind === "sensor" && chosen ? (
-              <label className="block">
-                <span className={label}>Sensor id on this board</span>
-                <input
-                  className={`${input} mt-1 font-mono`}
-                  value={targetId}
-                  maxLength={MAX_SENSOR_ID_LENGTH}
-                  disabled={running}
-                  onChange={(event) => setSensorId(event.target.value)}
-                />
-                <span className="mt-1 block text-xs text-fg-subtle">
+              <div>
+                <label className="block">
+                  <span className={label}>Sensor id on this board</span>
+                  <input
+                    className={`${input} mt-1 font-mono`}
+                    value={targetId}
+                    maxLength={MAX_SENSOR_ID_LENGTH}
+                    disabled={running}
+                    aria-describedby="apply-sensor-id-help"
+                    onChange={(event) => setSensorId(event.target.value)}
+                  />
+                </label>
+                <span id="apply-sensor-id-help" className="mt-1 block text-xs text-fg-subtle">
                   A sensor with this id is updated; otherwise one is added.
                 </span>
-              </label>
+              </div>
             ) : null}
           </div>
 

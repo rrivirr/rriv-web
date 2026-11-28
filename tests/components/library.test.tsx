@@ -107,6 +107,13 @@ describe("PublishPanel", () => {
     await user.click(screen.getByRole("button", { name: "Publish" }));
     expect(await screen.findByText("dl already exists")).toBeInTheDocument();
   });
+
+  it("won't publish a config with no driver recorded, and says why", async () => {
+    renderWithProviders(<PublishPanel content={{ ...content, dataloggerDriverId: null }} />);
+    expect(screen.getByText("This config has no driver recorded, so it can't be published.")).toBeInTheDocument();
+    expect(screen.queryByText("There's nothing of this kind to publish.")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Publish" })).toBeDisabled();
+  });
 });
 
 describe("SavedSnapshotsPanel", () => {
@@ -115,8 +122,8 @@ describe("SavedSnapshotsPanel", () => {
       id: "snap1",
       name: "before-trip",
       createdAt: "2026-11-01T00:00:00Z",
-      DataloggerConfig: [{ id: "d", config: { site_name: "A" } }],
-      SensorConfig: [{ id: "s", name: "ph01", config: { type: "ph" } }],
+      DataloggerConfig: [{ id: "d", config: { site_name: "A" }, dataloggerDriverId: "dd" }],
+      SensorConfig: [{ id: "s", name: "ph01", config: { type: "ph" }, sensorDriverId: "sd" }],
     },
   ];
 
@@ -156,13 +163,34 @@ describe("SavedSnapshotsPanel", () => {
     await waitFor(() => expect(deleted).toHaveBeenCalled());
   });
 
-  it("publishes a saved config as a whole device only", async () => {
+  it("publishes a saved config as a whole device only, with its drivers", async () => {
     const user = userEvent.setup();
-    server.use(http.get(`${api}/configSnapshot`, () => HttpResponse.json(snapshots)));
+    const created = vi.fn();
+    server.use(
+      http.get(`${api}/configSnapshot`, () => HttpResponse.json(snapshots)),
+      http.post(`${api}/configSnapshot/libraryConfig`, async ({ request }) => {
+        created(await request.json());
+        return HttpResponse.json({ id: "lib9", name: "trip-kit" }, { status: 201 });
+      }),
+    );
     renderWithProviders(<SavedSnapshotsPanel />);
     await user.click(await screen.findByRole("button", { name: "Publish" }));
     expect(screen.getByLabelText("What to publish")).toBeDisabled();
     expect(screen.getByLabelText("What to publish")).toHaveDisplayValue(/Whole device/);
+
+    await user.type(screen.getByLabelText(/^Name/), "trip-kit");
+    const publishButtons = screen.getAllByRole("button", { name: "Publish" });
+    await user.click(publishButtons[publishButtons.length - 1]!);
+    await waitFor(() =>
+      expect(created).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "trip-kit",
+          dataloggerDriverId: "dd",
+          datalogger: { site_name: "A" },
+          sensors: [{ type: "ph", name: "ph01", sensorDriverId: "sd" }],
+        }),
+      ),
+    );
   });
 });
 
