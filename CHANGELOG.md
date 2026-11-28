@@ -1,3 +1,9 @@
+## [1.5.1](https://github.com/rrivirr/rriv-web/compare/v1.5.0...v1.5.1) (2026-11-28)
+
+### Bug Fixes
+
+* describe sensor id field; test coverage ([f44ba1b](https://github.com/rrivirr/rriv-web/commit/f44ba1be957858c9d8b8220d5dc3595e86f2827d))
+
 # [1.5.0](https://github.com/rrivirr/rriv-web/compare/v1.4.0...v1.5.0) (2026-11-27)
 
 ### Features
