@@ -32,6 +32,22 @@ describe("LandingPage", () => {
     );
   });
 
+  it("prominently links to the system documentation and GitHub", () => {
+    renderWithProviders(<LandingPage />, { auth: { status: "unauthenticated" } });
+
+    const docs = screen.getByRole("link", { name: /System documentation/ });
+    expect(docs).toHaveAttribute("href", "https://rriv.gitbook.io/rriv-documentation/");
+    expect(docs).toHaveAttribute("target", "_blank");
+    expect(docs).toHaveAttribute("rel", "noreferrer");
+    expect(docs).toHaveClass("btn-ghost");
+
+    const github = screen.getByRole("link", { name: /RRIV on GitHub/ });
+    expect(github).toHaveAttribute("href", "https://github.com/rrivirr");
+    expect(github).toHaveAttribute("target", "_blank");
+    expect(github).toHaveAttribute("rel", "noreferrer");
+    expect(github).toHaveClass("btn-ghost");
+  });
+
   it("links to the project pages inside the app", () => {
     renderWithProviders(<LandingPage />, { auth: { status: "unauthenticated" } });
 

@@ -1,6 +1,7 @@
 import { Link, Navigate } from "react-router";
 import {
   IconArrowRight,
+  IconExternal,
   IconFlask,
   IconLeaf,
   IconWaves,
@@ -8,6 +9,9 @@ import {
 import { WaveField } from "@/assets/WaveField";
 import { useAuth } from "@/auth/useAuth";
 import { Spinner } from "@/components/Spinner";
+
+const DOCS_URL = "https://rriv.gitbook.io/rriv-documentation/";
+const GITHUB_URL = "https://github.com/rrivirr";
 
 const PILLARS = [
   {
@@ -87,6 +91,38 @@ export function LandingPage() {
             Rivers feed lakes, wetlands, oceans, animals, and people. Healthy
             watersheds remain a fundamental requirement for our survival.
           </p>
+        </div>
+      </section>
+
+      {/* ------------------------------------------------------- Get started */}
+      <section className="mx-auto w-full max-w-6xl px-4 pt-10 sm:px-6 sm:pt-12">
+        <div className="surface flex flex-col gap-4 p-6 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="text-base font-semibold text-fg">Get started</h2>
+            <p className="mt-1 text-sm leading-relaxed text-fg-muted">
+              Read the system documentation or explore the source on GitHub.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <a
+              href={DOCS_URL}
+              target="_blank"
+              rel="noreferrer"
+              className="btn btn-ghost"
+            >
+              System documentation
+              <IconArrowRight className="h-4 w-4" />
+            </a>
+            <a
+              href={GITHUB_URL}
+              target="_blank"
+              rel="noreferrer"
+              className="btn btn-ghost"
+            >
+              RRIV on GitHub
+              <IconExternal className="h-4 w-4" />
+            </a>
+          </div>
         </div>
       </section>
 
