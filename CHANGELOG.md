@@ -1,3 +1,9 @@
+## [1.5.3](https://github.com/rrivirr/rriv-web/compare/v1.5.2...v1.5.3) (2026-12-22)
+
+### Bug Fixes
+
+* device config application ([dad28a3](https://github.com/rrivirr/rriv-web/commit/dad28a32c116097a1b7502cd6e7546be057afcee))
+
 ## [1.5.2](https://github.com/rrivirr/rriv-web/compare/v1.5.1...v1.5.2) (2026-12-22)
 
 ### Bug Fixes
