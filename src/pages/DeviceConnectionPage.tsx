@@ -61,6 +61,26 @@ function DeviceConnection() {
   const [tab, setTab] = useState<Tab>(firstTab);
   const [skippedSetup, setSkippedSetup] = useState(false);
   const [setupResult, setSetupResult] = useState<Feedback | null>(null);
+  const [resetApplyActive, setResetApplyActive] = useState(false);
+  const [resetWorkspaceHold, setResetWorkspaceHold] = useState(false);
+  const applyingConfigReset = resetApplyActive || resetWorkspaceHold;
+  const onResetActiveChange = (active: boolean) => {
+    setResetApplyActive(active);
+    if (active) setResetWorkspaceHold(true);
+  };
+
+  // Keep the workspace (and the apply results) mounted briefly after the
+  // reset apply finishes while the board's ownership/details settle.
+  useEffect(() => {
+    if (resetApplyActive || !resetWorkspaceHold) return;
+    if (
+      serial.status !== "connected" ||
+      link.stage === "ready" ||
+      link.stage === "no-context"
+    ) {
+      setResetWorkspaceHold(false);
+    }
+  }, [resetApplyActive, resetWorkspaceHold, serial.status, link.stage]);
 
   const serialNumber = serial.info?.serialNumber ?? null;
   // A different board (or a fresh connection) starts setup over.
@@ -89,7 +109,7 @@ function DeviceConnection() {
       </Page>
     );
   }
-  if (serial.status !== "connected" || !client) {
+  if ((serial.status !== "connected" || !client) && !applyingConfigReset) {
     return (
       <Page>
         <FirmwareProgressCard serial={serial} />
@@ -100,7 +120,10 @@ function DeviceConnection() {
   }
 
   // Only an owned board without a context may be used before setup finishes.
-  const showWorkspace = link.stage === "ready" || (link.stage === "no-context" && skippedSetup);
+  const showWorkspace =
+    applyingConfigReset ||
+    link.stage === "ready" ||
+    (link.stage === "no-context" && skippedSetup);
   // Streaming mode floods the line; keep request/response tools out of its way.
   const locked = serial.watching;
 
@@ -173,17 +196,29 @@ function DeviceConnection() {
             <Callout tone="info">Stop live data to read or change the board's config.</Callout>
           ) : null}
 
-          <Tabs tabs={tabs} value={tab} onChange={setTab} />
+          <Tabs
+            tabs={tabs}
+            value={tab}
+            onChange={(next) => {
+              if (!applyingConfigReset) setTab(next);
+            }}
+          />
           <TabPanel id={tab}>
             {tab === "overview" ? <OverviewTab serial={serial} link={link} locked={locked} /> : null}
-            {tab === "sensors" ? <SensorsTab client={client} link={link} locked={locked} /> : null}
+            {tab === "sensors" && client ? <SensorsTab client={client} link={link} locked={locked} /> : null}
             {tab === "datalogger" ? <DataloggerTab serial={serial} link={link} locked={locked} /> : null}
             {tab === "library" ? (
-              <LibraryApplyTab serial={serial} link={link} locked={locked} request={applyRequest} />
+              <LibraryApplyTab
+                serial={serial}
+                link={link}
+                locked={locked}
+                request={applyRequest}
+                onResetActiveChange={onResetActiveChange}
+              />
             ) : null}
             {tab === "live" ? <LiveTab serial={serial} /> : null}
             {tab === "firmware" ? <FirmwareTab serial={serial} locked={locked} /> : null}
-            {tab === "console" ? (
+            {tab === "console" && client ? (
               <ConsoleTab
                 client={client}
                 transcript={serial.transcript}

@@ -1156,10 +1156,47 @@ describe("DeviceConnectionPage", () => {
       ],
     };
 
+    const resetDataloggerState = () => ({
+      site_name: "site",
+      logger_name: "MyLogger",
+      deployment_identifier: "deployment",
+      interactive_logging_interval: 1,
+      sleep_interval: 15,
+      start_up_delay: 0,
+      delay_between_bursts: 0,
+      bursts_per_measurement_cycle: 1,
+      mode: "interactive",
+      lock_mode: false,
+      interactive_logging: false,
+      enable_lorawan_telemetry: false,
+      enable_modbus_rtu: false,
+      enable_sdi12: false,
+    });
+
+    /** Wait for the apply's `datalogger reset`, then reconnect a freshly-reset board. */
+    async function restartAfterReset(
+      board: ReturnType<typeof makeBoard>,
+      serial: ReturnType<typeof installSerial>,
+      configure?: (restarted: ReturnType<typeof makeBoard>) => void,
+    ) {
+      const restarted = makeBoard();
+      restarted.state.datalogger = resetDataloggerState();
+      restarted.state.sensors.clear();
+      configure?.(restarted);
+      await waitFor(() =>
+        expect(board.written).toContainEqual({ object: "datalogger", action: "reset" }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      await act(async () => {
+        serial.fire("connect", restarted.port);
+      });
+      return restarted;
+    }
+
     /** A linked board with an extra sensor, opened from a library link; returns the upload spies. */
     async function openFromLink(board: ReturnType<typeof makeBoard>, library = systemLibrary) {
       board.state.sensors.set("ph01", { id: "ph01", type: "ph", wait_time: 1 });
-      installSerial([], board.port);
+      const serial = installSerial([], board.port);
       const user = userEvent.setup();
       const dataloggerSynced = vi.fn();
       const sensorSynced = vi.fn();
@@ -1191,12 +1228,12 @@ describe("DeviceConnectionPage", () => {
       await waitFor(() =>
         expect(screen.getByLabelText("Version")).toHaveDisplayValue(/v2 \(latest\)/),
       );
-      return { user, dataloggerSynced, sensorSynced, sensorRemoved };
+      return { user, serial, dataloggerSynced, sensorSynced, sensorRemoved };
     }
 
-    it("opens a library link ready to apply, previews it, and replaces the board's config", async () => {
+    it("opens a library link ready to apply, resets first, then replaces the board's config", async () => {
       const board = makeBoard();
-      const { user, dataloggerSynced, sensorSynced, sensorRemoved } = await openFromLink(board);
+      const { user, serial, dataloggerSynced, sensorSynced, sensorRemoved } = await openFromLink(board);
       // Saved with other firmware than the board's (9.9.9): a warning, not a block.
       expect(screen.getByText(/Saved with firmware 1\.4\.0; this board runs 9\.9\.9/)).toBeInTheDocument();
 
@@ -1204,9 +1241,9 @@ describe("DeviceConnectionPage", () => {
       const planned = await screen.findByRole("list", { name: "Planned changes" });
       const steps = within(planned).getAllByRole("listitem");
       expect(steps.map((step) => step.textContent)).toEqual([
-        expect.stringContaining("Remove sensor ph01 (ph); it isn't in this config"),
+        expect.stringContaining("Reset datalogger to defaults (no sensors); the board restarts and reconnects"),
         expect.stringContaining("Datalogger: change 1 setting"),
-        expect.stringContaining("Sensor temp01: change 1 setting"),
+        expect.stringContaining("Add sensor temp01 (ds18b20)"),
         expect.stringContaining("Add sensor co2 (k30_co2)"),
       ]);
       // Field mode is never sent from the library.
@@ -1214,13 +1251,20 @@ describe("DeviceConnectionPage", () => {
       expect(board.state.sensors.has("ph01")).toBe(true);
 
       await user.click(screen.getByRole("button", { name: "Apply 4 changes" }));
+      const restarted = await restartAfterReset(board, serial);
       expect(await screen.findByText(/Applied to the board\. The board's new config is synced/)).toBeInTheDocument();
 
-      expect(board.state.sensors.has("ph01")).toBe(false);
-      expect(board.state.datalogger.site_name).toBe("SITE-B");
-      expect(board.state.datalogger.mode).toBe("interactive");
-      expect(board.state.sensors.get("co2")).toMatchObject({ type: "k30_co2", wait_time: 2 });
-      expect(board.written).toContainEqual({ object: "sensor", action: "set", id: "temp01", wait_time: 9 });
+      expect(restarted.state.sensors.has("ph01")).toBe(false);
+      expect(restarted.state.datalogger.site_name).toBe("SITE-B");
+      expect(restarted.state.datalogger.mode).toBe("interactive");
+      expect(restarted.state.sensors.get("co2")).toMatchObject({ type: "k30_co2", wait_time: 2 });
+      expect(restarted.written).toContainEqual({
+        object: "sensor",
+        action: "set",
+        id: "temp01",
+        type: "ds18b20",
+        wait_time: 9,
+      });
       expect(dataloggerSynced).toHaveBeenCalledWith(
         expect.objectContaining({ config: expect.objectContaining({ site_name: "SITE-B" }) }),
       );
@@ -1251,32 +1295,41 @@ describe("DeviceConnectionPage", () => {
 
     it("stops at a failed step and retries only the rest", async () => {
       const board = makeBoard();
-      const { user, sensorSynced } = await openFromLink(board);
-      // The board refuses to add the new sensor the first time.
-      board.state.refuse = (command) => command.object === "sensor" && command.id === "co2";
+      const { user, serial, sensorSynced } = await openFromLink(board);
 
       await user.click(screen.getByRole("button", { name: "Review changes" }));
       await user.click(await screen.findByRole("button", { name: "Apply 4 changes" }));
+      // The restarted board refuses to add the new sensor the first time.
+      const restarted = await restartAfterReset(board, serial, (next) => {
+        next.state.refuse = (command) => command.object === "sensor" && command.id === "co2";
+      });
       expect(await screen.findByText(/The apply stopped part-way/)).toBeInTheDocument();
       expect(screen.getByText("Failed")).toBeInTheDocument();
       expect(screen.getByText("sensor type not found")).toBeInTheDocument();
       // What did reach the board is still uploaded.
       expect(sensorSynced).toHaveBeenCalledWith(expect.objectContaining({ name: "temp01" }));
-      expect(board.state.sensors.has("co2")).toBe(false);
+      expect(restarted.state.sensors.has("co2")).toBe(false);
 
-      board.state.refuse = null;
-      const removes = board.written.filter((command) => command.action === "remove").length;
+      restarted.state.refuse = null;
+      const dataloggerSets = restarted.written.filter(
+        (command) => command.object === "datalogger" && command.action === "set",
+      ).length;
       await user.click(screen.getByRole("button", { name: "Retry the rest" }));
       expect(await screen.findByText(/Applied to the board\. The board's new config is synced/)).toBeInTheDocument();
-      expect(board.state.sensors.get("co2")).toMatchObject({ type: "k30_co2" });
-      // The steps that were done aren't sent again.
-      expect(board.written.filter((command) => command.action === "remove")).toHaveLength(removes);
+      expect(restarted.state.sensors.get("co2")).toMatchObject({ type: "k30_co2" });
+      // The done steps (reset, datalogger, temp01) aren't sent again.
+      expect(board.written.filter((command) => command.action === "reset")).toHaveLength(1);
+      expect(
+        restarted.written.filter(
+          (command) => command.object === "datalogger" && command.action === "set",
+        ),
+      ).toHaveLength(dataloggerSets);
     });
 
     it("applies a saved snapshot from its link, clearing the library source", async () => {
       const board = makeBoard();
       board.state.sensors.set("ph01", { id: "ph01", type: "ph", wait_time: 1 });
-      installSerial([], board.port);
+      const serial = installSerial([], board.port);
       const user = userEvent.setup();
       const dataloggerSynced = vi.fn();
       const sensorSynced = vi.fn();
@@ -1313,12 +1366,13 @@ describe("DeviceConnectionPage", () => {
 
       await user.click(screen.getByRole("button", { name: "Review changes" }));
       const planned = await screen.findByRole("list", { name: "Planned changes" });
-      expect(within(planned).getByText(/Remove sensor ph01/)).toBeInTheDocument();
+      expect(within(planned).getByText(/Reset datalogger to defaults/)).toBeInTheDocument();
       await user.click(screen.getByRole("button", { name: /^Apply \d+ changes?$/ }));
+      const restarted = await restartAfterReset(board, serial);
       expect(await screen.findByText(/Applied to the board\. The board's new config is synced/)).toBeInTheDocument();
 
-      expect(board.state.sensors.has("ph01")).toBe(false);
-      expect(board.state.datalogger.site_name).toBe("SITE-C");
+      expect(restarted.state.sensors.has("ph01")).toBe(false);
+      expect(restarted.state.datalogger.site_name).toBe("SITE-C");
       // Not a library version: every upload clears the source.
       expect(dataloggerSynced).toHaveBeenCalledWith(expect.objectContaining({ source: null }));
       for (const [body] of sensorSynced.mock.calls) expect(body).toMatchObject({ source: null });
@@ -1365,12 +1419,12 @@ describe("DeviceConnectionPage", () => {
       const board = makeBoard();
       // The datalogger already matches v2; the sensors don't.
       board.state.datalogger.site_name = "SITE-B";
-      const { user, dataloggerSynced, sensorSynced } = await openFromLink(board);
+      const { user, serial, dataloggerSynced, sensorSynced } = await openFromLink(board);
 
       await user.click(screen.getByRole("button", { name: "Review changes" }));
-      const planned = await screen.findByRole("list", { name: "Planned changes" });
-      expect(within(planned).queryByText(/^Datalogger/)).not.toBeInTheDocument();
+      await screen.findByRole("list", { name: "Planned changes" });
       await user.click(screen.getByRole("button", { name: /^Apply \d+ changes?$/ }));
+      await restartAfterReset(board, serial);
       expect(await screen.findByText(/Applied to the board\. The board's new config is synced/)).toBeInTheDocument();
 
       const source = { kind: "system", versionId: "slv2" };

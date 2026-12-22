@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import {
   type ApplyKind,
@@ -19,7 +19,9 @@ import {
   type ApplyPlan,
   type ApplySource,
   type ApplyStep,
+  DATALOGGER_RESET,
   MAX_SENSOR_ID_LENGTH,
+  type SerialClient,
   type SerialConnection,
   type SettingChange,
   type StepResult,
@@ -54,12 +56,15 @@ export function LibraryApplyTab({
   link,
   locked,
   request,
+  onResetActiveChange,
 }: {
   serial: SerialConnection;
   link: BoardLink;
   locked: boolean;
   /** From `/connect?apply=…`: the config to start with. */
   request: ApplyRequest | null;
+  /** Keeps the workspace mounted while a whole-board apply resets/reconnects the board. */
+  onResetActiveChange?: (active: boolean) => void;
 }) {
   const [kind, setKind] = useState<ApplyKind>(request?.kind ?? "system");
   const [configId, setConfigId] = useState(request?.id ?? "");
@@ -67,8 +72,11 @@ export function LibraryApplyTab({
   const [sensorId, setSensorId] = useState<string | null>(null);
   const [plan, setPlan] = useState<ApplyPlan | null>(null);
   const [results, setResults] = useState<StepResult[] | null>(null);
+  const [preResetSensorIds, setPreResetSensorIds] = useState<string[]>([]);
   const task = useTask();
   const client = serial.client;
+  const serialRef = useRef(serial);
+  serialRef.current = serial;
 
   const isSaved = kind === "saved";
   const libraryKind = isSaved ? "system" : kind;
@@ -143,20 +151,54 @@ export function LibraryApplyTab({
     void task.run("review", async () => {
       if (!source) return { tone: "danger", message: "There's no config to apply." };
       setResults(null);
-      setPlan(planApply(await readBoardConfig(client!), source));
+      const board = await readBoardConfig(client!);
+      setPreResetSensorIds(board.sensors.map((sensor) => String(sensor.id).toLowerCase()));
+      setPlan(planApply(board, source));
     });
 
-  const apply = (start = 0) =>
+  /** Send `datalogger reset`, wait for the board to restart/reconnect, and return its new client. */
+  const resetAndReconnect = async (): Promise<SerialClient> => {
+    const current = serialRef.current;
+    const sentAt = Date.now();
+    await current.sendRestarting(
+      DATALOGGER_RESET,
+      "Applying a whole-device config: resetting the datalogger settings to their defaults. The board restarts and reconnects automatically.",
+    );
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
+      const next = serialRef.current;
+      if (next.status === "connected" && next.client && next.connectedAt > sentAt) {
+        return next.client;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    throw new Error("The board didn't reconnect after the datalogger reset.");
+  };
+
+  const apply = (start = 0) => {
+    const willReset = Boolean(
+      plan?.steps.some((step, index) => step.kind === "datalogger-reset" && index >= start),
+    );
+    if (willReset) onResetActiveChange?.(true);
     void task.run("apply", async () => {
-      if (!plan) return;
-      const next = await runApplyPlan(client!, plan.steps, {
-        start,
-        previous: results ?? undefined,
-        onProgress: setResults,
-      });
-      setResults(next);
-      return syncApplied(plan.steps, next, origin);
+      if (!plan) {
+        if (willReset) onResetActiveChange?.(false);
+        return;
+      }
+      try {
+        const next = await runApplyPlan(client!, plan.steps, {
+          start,
+          previous: results ?? undefined,
+          onProgress: setResults,
+          reset: resetAndReconnect,
+        });
+        setResults(next);
+        return await syncApplied(plan.steps, next, origin);
+      } finally {
+        if (willReset) onResetActiveChange?.(false);
+      }
     });
+  };
 
   /**
    * Upload what the board reports for the given objects, recorded as coming
@@ -166,7 +208,9 @@ export function LibraryApplyTab({
     objects: { datalogger: boolean; sensorIds: string[]; removed: string[] },
     from: ConfigSource | null | undefined,
   ): Promise<SyncOutcome[]> => {
-    const board = await readBoardConfig(client!);
+    const active = serialRef.current.client;
+    if (!active) throw new Error("The board disconnected before its config could be read back.");
+    const board = await readBoardConfig(active);
     const outcomes: SyncOutcome[] = [];
     // Recorded with the drivers the applied config was saved with.
     const drivers = driversOf(source);
@@ -209,12 +253,23 @@ export function LibraryApplyTab({
     from: ConfigSource | null | undefined,
   ): Promise<Feedback> => {
     const succeeded = steps.filter((_, index) => done[index]?.status === "done");
-    const changed = succeeded.filter((step) => step.kind !== "sensor-remove");
+    const resetDone = steps.some(
+      (step, index) => step.kind === "datalogger-reset" && done[index]?.status === "done",
+    );
+    const changed = succeeded.filter(
+      (step) => step.kind !== "sensor-remove" && step.kind !== "datalogger-reset",
+    );
     // Removed and not added back (a type change re-adds under the same id).
-    const removed = succeeded
+    const removedBySteps = succeeded
       .filter((step) => step.kind === "sensor-remove")
       .map((step) => step.id)
       .filter((id) => !changed.some((step) => step.kind === "sensor-add" && step.id === id));
+    // A reset clears every sensor slot; old sensors not in the new config are removed.
+    const newSensorIds = covered?.sensorIds ?? [];
+    const removedByReset = resetDone
+      ? preResetSensorIds.filter((id) => !newSensorIds.includes(id))
+      : [];
+    const removed = [...new Set([...removedBySteps, ...removedByReset])];
     const failed = done.some((result) => result.status === "failed");
     const ignored = done.some(
       (result) => result.status === "done" && result.unapplied.length > 0,
@@ -419,7 +474,7 @@ export function LibraryApplyTab({
           title="Changes to the board"
           subtitle={
             kind === "system" || isSaved
-              ? "The board will match this config exactly. Sensors that aren't in it are removed."
+              ? "The board is reset to defaults and restarts, then matches this config exactly. Sensors that aren't in it are removed."
               : "Only what this config covers changes; everything else on the board stays as it is."
           }
         >
@@ -522,6 +577,8 @@ const show = (value: unknown) => (value === undefined ? "not set" : JSON.stringi
 
 function stepTitle(step: ApplyStep): string {
   switch (step.kind) {
+    case "datalogger-reset":
+      return "Reset datalogger to defaults (no sensors); the board restarts and reconnects";
     case "sensor-remove":
       return step.reason === "type-changed"
         ? `Remove sensor ${step.id} (${step.type || "unknown type"}); it's added back with a new type`
@@ -551,12 +608,17 @@ function StepItem({
         ? Object.entries(step.requested).map(([key, to]) => ({ key, from: undefined, to }))
         : [];
   const removal = step.kind === "sensor-remove";
+  const reset = step.kind === "datalogger-reset";
 
   return (
     <li
       className={[
         "rounded-lg border px-3 py-2",
-        removal ? "border-red-500/30 bg-red-500/5" : "border-border bg-surface-2/30",
+        removal
+          ? "border-red-500/30 bg-red-500/5"
+          : reset
+            ? "border-accent/40 bg-accent/5"
+            : "border-border bg-surface-2/30",
       ].join(" ")}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">

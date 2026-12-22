@@ -57,6 +57,7 @@ export interface SettingChange {
 }
 
 export type ApplyStep =
+  | { kind: "datalogger-reset" }
   | { kind: "sensor-remove"; id: string; type: string; reason: "not-in-config" | "type-changed" }
   | { kind: "datalogger-set"; changes: SettingChange[]; command: SerialRecord; requested: SerialRecord }
   | { kind: "sensor-add"; id: string; type: string; command: SerialRecord; requested: SerialRecord }
@@ -96,6 +97,29 @@ const DATALOGGER_SKIPPED: Record<string, string> = {
   mode: "The mode is switched on the Datalogger tab; applying field mode would stop the board answering.",
   delay_between_bursts: "The firmware can't set this over USB.",
   deployment_timestamp: "The firmware can't set this over USB.",
+};
+
+/**
+ * What `datalogger get` reports after `datalogger reset` (`DataloggerSettings::new`
+ * + `configure_defaults` in the firmware). A system config is applied on top
+ * of this baseline after the reset.
+ */
+const DATALOGGER_DEFAULTS: SerialRecord = {
+  site_name: "site",
+  logger_name: "MyLogger",
+  deployment_identifier: "deployment",
+  deployment_timestamp: 0,
+  interactive_logging_interval: 1,
+  sleep_interval: 15,
+  start_up_delay: 0,
+  delay_between_bursts: 0,
+  bursts_per_measurement_cycle: 1,
+  mode: "interactive",
+  lock_mode: false,
+  interactive_logging: false,
+  enable_lorawan_telemetry: false,
+  enable_modbus_rtu: false,
+  enable_sdi12: false,
 };
 
 /** Keys that describe the command rather than a setting. */
@@ -192,39 +216,19 @@ function planSensor(
   return { kind: "sensor-set", id, changes, command, requested };
 }
 
-/**
- * The steps that make the board match `source`, in the order they run:
- * removals first (they free slots and pins for new sensors), then the
- * datalogger, then each sensor. Settings that already match aren't sent.
- */
-export function planApply(board: BoardConfig, source: ApplySource): ApplyPlan {
+type PlannedSensor = { id: string; sensor: ConfigSensor };
+
+/** The diff steps against the board as it is now. */
+function planDiffSteps(
+  board: BoardConfig,
+  source: ApplySource,
+  sensors: PlannedSensor[],
+  problems: string[],
+): { steps: ApplyStep[]; skipped: SkippedSetting[] } {
   const steps: ApplyStep[] = [];
   const skipped: SkippedSetting[] = [];
-  const problems: string[] = [];
-
   const onBoard = new Map(board.sensors.map((sensor) => [asText(sensor.id).toLowerCase(), sensor]));
-  const wanted =
-    source.kind === "system" ? source.sensors : source.kind === "sensor" ? [source.sensor] : [];
-
-  const ids = new Set<string>();
-  const sensors: Array<{ id: string; sensor: ConfigSensor }> = [];
-  for (const sensor of wanted) {
-    const id = sensor.id.trim().toLowerCase();
-    if (!id) {
-      problems.push("A sensor in the config has no id.");
-      continue;
-    }
-    if (byteLength(id) > MAX_SENSOR_ID_LENGTH) {
-      problems.push(`Sensor id "${id}" is longer than ${MAX_SENSOR_ID_LENGTH} characters.`);
-      continue;
-    }
-    if (ids.has(id)) {
-      problems.push(`Sensor id "${id}" appears more than once in the config.`);
-      continue;
-    }
-    ids.add(id);
-    sensors.push({ id, sensor });
-  }
+  const ids = new Set(sensors.map(({ id }) => id));
 
   if (source.kind === "system") {
     for (const [id, existing] of onBoard) {
@@ -253,6 +257,65 @@ export function planApply(board: BoardConfig, source: ApplySource): ApplyPlan {
     if (step) steps.push(step);
   }
 
+  return { steps, skipped };
+}
+
+/**
+ * The steps that make the board match `source`.
+ *
+ * Datalogger/sensor configs send only what differs. A whole-board (`system`)
+ * config resets the datalogger first (default settings, no sensors, board
+ * restarts), then sets the config's datalogger settings and adds every
+ * config sensor. A board that already matches gets no steps and is not reset.
+ */
+export function planApply(board: BoardConfig, source: ApplySource): ApplyPlan {
+  const problems: string[] = [];
+  const wanted =
+    source.kind === "system" ? source.sensors : source.kind === "sensor" ? [source.sensor] : [];
+
+  const ids = new Set<string>();
+  const sensors: PlannedSensor[] = [];
+  for (const sensor of wanted) {
+    const id = sensor.id.trim().toLowerCase();
+    if (!id) {
+      problems.push("A sensor in the config has no id.");
+      continue;
+    }
+    if (byteLength(id) > MAX_SENSOR_ID_LENGTH) {
+      problems.push(`Sensor id "${id}" is longer than ${MAX_SENSOR_ID_LENGTH} characters.`);
+      continue;
+    }
+    if (ids.has(id)) {
+      problems.push(`Sensor id "${id}" appears more than once in the config.`);
+      continue;
+    }
+    ids.add(id);
+    sensors.push({ id, sensor });
+  }
+
+  if (source.kind !== "system") {
+    const { steps, skipped } = planDiffSteps(board, source, sensors, problems);
+    return { steps, skipped, problems };
+  }
+
+  // If the board already matches the config, leave it alone (no reset/restart).
+  const existingProblems: string[] = [];
+  const existing = planDiffSteps(board, source, sensors, existingProblems);
+  if (existingProblems.length === 0 && existing.steps.length === 0) {
+    return { steps: [], skipped: existing.skipped, problems: [] };
+  }
+
+  // Otherwise reset to the firmware defaults and apply the whole config from there.
+  const skipped: SkippedSetting[] = [];
+  const steps: ApplyStep[] = [{ kind: "datalogger-reset" }];
+  if (source.datalogger) {
+    const step = planDatalogger(DATALOGGER_DEFAULTS, source.datalogger, skipped, problems);
+    if (step) steps.push(step);
+  }
+  for (const { id, sensor } of sensors) {
+    const step = planSensor(undefined, sensor, id, problems);
+    if (step) steps.push(step);
+  }
   return { steps, skipped, problems };
 }
 
@@ -269,8 +332,19 @@ export type StepResult =
   | { status: "failed"; error: string }
   | { status: "not-run" };
 
-const commandFor = (step: ApplyStep): SerialRecord =>
+const commandFor = (step: Exclude<ApplyStep, { kind: "datalogger-reset" }>): SerialRecord =>
   step.kind === "sensor-remove" ? { object: "sensor", action: "remove", id: step.id } : step.command;
+
+export interface RunApplyOptions {
+  start?: number;
+  previous?: StepResult[];
+  onProgress?: (results: StepResult[]) => void;
+  /**
+   * Runs a `datalogger-reset` step: sends the reset, waits for the board to
+   * reconnect, and resolves with the new client for the following steps.
+   */
+  reset?: (client: SerialClient) => Promise<SerialClient>;
+}
 
 /**
  * Send `steps` from `start` onwards, one at a time, stopping at the first
@@ -280,16 +354,38 @@ const commandFor = (step: ApplyStep): SerialRecord =>
 export async function runApplyPlan(
   client: SerialClient,
   steps: ApplyStep[],
-  options: { start?: number; previous?: StepResult[]; onProgress?: (results: StepResult[]) => void } = {},
+  options: RunApplyOptions = {},
 ): Promise<StepResult[]> {
   const start = options.start ?? 0;
   const results: StepResult[] = steps.map(
     (_, index) => (index < start ? options.previous?.[index] : undefined) ?? { status: "not-run" },
   );
+  let active = client;
   for (let index = start; index < steps.length; index += 1) {
     const step = steps[index]!;
+    if (step.kind === "datalogger-reset") {
+      if (!options.reset) {
+        results[index] = { status: "failed", error: "No reset handler for this plan." };
+        options.onProgress?.([...results]);
+        break;
+      }
+      try {
+        active = await options.reset(active);
+        results[index] = {
+          status: "done",
+          reply: { message: "datalogger reset, restarting" },
+          unapplied: [],
+        };
+      } catch (cause) {
+        results[index] = { status: "failed", error: cause instanceof Error ? cause.message : String(cause) };
+        options.onProgress?.([...results]);
+        break;
+      }
+      options.onProgress?.([...results]);
+      continue;
+    }
     try {
-      const reply = await client.send(commandFor(step));
+      const reply = await active.send(commandFor(step));
       results[index] = {
         status: "done",
         reply,

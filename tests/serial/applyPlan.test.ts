@@ -79,7 +79,7 @@ describe("planApply", () => {
     ]);
   });
 
-  it("replaces the whole board: removals first, then datalogger, then sensors", () => {
+  it("replaces the whole board: reset first, then datalogger and every sensor", () => {
     const plan = planApply(board(), {
       kind: "system",
       datalogger: { site_name: "SITE-B" },
@@ -90,18 +90,34 @@ describe("planApply", () => {
     });
     expect(plan.problems).toEqual([]);
     expect(plan.steps.map((step) => [step.kind, "id" in step ? step.id : null])).toEqual([
-      ["sensor-remove", "ph01"],
+      ["datalogger-reset", null],
       ["datalogger-set", null],
-      ["sensor-set", "temp01"],
+      ["sensor-add", "temp01"],
       ["sensor-add", "co2"],
     ]);
-    // Updates never resend the type (the firmware refuses it).
+    expect(plan.steps[1]).toMatchObject({
+      changes: [{ key: "site_name", from: "site", to: "SITE-B" }],
+      command: { object: "datalogger", action: "set", site_name: "SITE-B" },
+    });
     expect(plan.steps[2]).toMatchObject({
-      command: { object: "sensor", action: "set", id: "temp01", wait_time: 9 },
+      command: { object: "sensor", action: "set", id: "temp01", type: "ds18b20", wait_time: 9 },
     });
     expect(plan.steps[3]).toMatchObject({
       command: { object: "sensor", action: "set", id: "co2", type: "k30_co2", wait_time: 2 },
     });
+  });
+
+  it("does not reset a whole-board config that already matches", () => {
+    const plan = planApply(board(), {
+      kind: "system",
+      datalogger: { site_name: "SITE-A" },
+      sensors: [
+        { id: "temp01", config: { type: "ds18b20", wait_time: 5 } },
+        { id: "ph01", config: { type: "ph", wait_time: 1 } },
+      ],
+    });
+    expect(plan.problems).toEqual([]);
+    expect(plan.steps).toEqual([]);
   });
 
   it("removes and re-adds a sensor whose type changes", () => {
@@ -181,18 +197,21 @@ describe("runApplyPlan", () => {
     sensors: [{ id: "temp01", config: { type: "ds18b20", wait_time: 9 } }],
   });
 
-  it("sends each step and flags settings the reply doesn't reflect", async () => {
+  it("resets, sends each step with the reconnected client, and flags unapplied settings", async () => {
     const send = vi.fn(async (command: Record<string, unknown>) =>
       command.object === "datalogger" ? { site_name: "SITE-A" } : { ...command },
     );
+    const reconnected = { send } as unknown as SerialClient;
+    const reset = vi.fn(async () => reconnected);
     const progress = vi.fn();
     const results = await runApplyPlan({ send } as unknown as SerialClient, plan.steps, {
       onProgress: progress,
+      reset,
     });
+    expect(reset).toHaveBeenCalledTimes(1);
     expect(send.mock.calls.map(([command]) => command)).toEqual([
-      { object: "sensor", action: "remove", id: "ph01" },
       { object: "datalogger", action: "set", site_name: "SITE-B" },
-      { object: "sensor", action: "set", id: "temp01", wait_time: 9 },
+      { object: "sensor", action: "set", id: "temp01", type: "ds18b20", wait_time: 9 },
     ]);
     expect(results.map((result) => result.status)).toEqual(["done", "done", "done"]);
     expect(results[1]).toMatchObject({
@@ -208,13 +227,20 @@ describe("runApplyPlan", () => {
       return { ...command };
     });
     const client = { send } as unknown as SerialClient;
-    const first = await runApplyPlan(client, plan.steps);
+    const reset = vi.fn(async () => client);
+    const first = await runApplyPlan(client, plan.steps, { reset });
     expect(first.map((result) => result.status)).toEqual(["done", "failed", "not-run"]);
     expect(first[1]).toEqual({ status: "failed", error: "bad value" });
 
     fail = false;
     send.mockClear();
-    const retried = await runApplyPlan(client, plan.steps, { start: 1, previous: first });
+    reset.mockClear();
+    const retried = await runApplyPlan(client, plan.steps, {
+      start: 1,
+      previous: first,
+      reset,
+    });
+    expect(reset).not.toHaveBeenCalled();
     expect(send).toHaveBeenCalledTimes(2);
     expect(retried.map((result) => result.status)).toEqual(["done", "done", "done"]);
   });
