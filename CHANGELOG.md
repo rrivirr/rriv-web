@@ -1,3 +1,9 @@
+## [1.5.2](https://github.com/rrivirr/rriv-web/compare/v1.5.1...v1.5.2) (2026-12-22)
+
+### Bug Fixes
+
+* add github/system docs url to the homepage ([d2a20f0](https://github.com/rrivirr/rriv-web/commit/d2a20f0c6d7f1efcf936ad13c5227385b6b8d0be))
+
 ## [1.5.1](https://github.com/rrivirr/rriv-web/compare/v1.5.0...v1.5.1) (2026-11-28)
 
 ### Bug Fixes
